@@ -522,11 +522,17 @@ def _dedup_by_biomarker(flags: list[RiskFlag], session: SASession, max_flags: in
         context_str = ""
         if worst_dp is not None and worst_dp_data is not None and worst_dp.id != latest_dp.id:
             worst_date = worst_dp_data.report_date.strftime("%d.%m.%Y") if worst_dp_data.report_date else "?"
-            worst_dev_str = _deviation_str(worst_dp.value, ref_low, ref_high)
+            # Format the historical value with ITS OWN unit and reference range:
+            # the series is merged by base name, so an older value may come
+            # from another lab (different range) or another unit (mg/dl vs
+            # mmol/l). Using the latest point's unit/range mislabeled e.g.
+            # "250 mg/dl" as "250 mmol/l, 4364% über der Obergrenze".
+            worst_unit = worst_dp.unit or ""
+            worst_dev_str = _deviation_str(worst_dp.value, worst_dp.ref_low, worst_dp.ref_high)
             if worst_dev_str:
-                context_str = f"Bisheriger Extremwert: {worst_dp.value} {unit} ({worst_date}, {worst_dev_str})"
+                context_str = f"Bisheriger Extremwert: {worst_dp.value} {worst_unit} ({worst_date}, {worst_dev_str})"
             else:
-                context_str = f"Bisheriger Extremwert: {worst_dp.value} {unit} ({worst_date})"
+                context_str = f"Bisheriger Extremwert: {worst_dp.value} {worst_unit} ({worst_date})"
 
         parts = [f"{display_name}: {status_str} (Referenzbereich {range_str} {unit})"]
         if context_str:
@@ -974,6 +980,7 @@ def _analyze_patient(session: SASession, patient: Patient) -> list[RiskFlag]:
         .all()
     )
 
+    series = []
     for lname, lunit in biomarker_groups:
         dps = (
             # ``report_date`` here is the measurement date (_measured_at): the
@@ -992,12 +999,32 @@ def _analyze_patient(session: SASession, patient: Patient) -> list[RiskFlag]:
             .all()
         )
 
-        if not dps:
-            continue
+        if dps:
+            series.append((normalize_canonical_name(lname), dps))
 
-        flags.extend(_detect_critical_values(dps))
+    # Detection groups by (name, unit) — values in different units cannot form
+    # one trend — but _dedup_by_biomarker merges by base name. When a marker
+    # switched units (Glukose mg/dl in 2024, mmol/l in 2025) the OLD unit's
+    # series still ends in its own "latest" value, and a critical/abnormal
+    # value there was reported as current although the marker's newest
+    # measurement (in the other unit) is normal. critical_value and
+    # value_changed both claim the value is current, so they only run on the
+    # series that holds the marker's newest measurement.
+    newest_by_marker: dict[str, datetime] = {}
+    for key, dps in series:
+        last = dps[-1].report_date
+        if last is not None and (key not in newest_by_marker or last > newest_by_marker[key]):
+            newest_by_marker[key] = last
+
+    for key, dps in series:
+        last = dps[-1].report_date
+        newest = newest_by_marker.get(key)
+        is_current = last is None or newest is None or last >= newest
+        if is_current:
+            flags.extend(_detect_critical_values(dps))
         flags.extend(_detect_concerning_trends(dps))
-        flags.extend(_detect_value_changes(dps, reports))
+        if is_current:
+            flags.extend(_detect_value_changes(dps, reports))
 
     # 2. Cross-biomarker pattern detection
     flags.extend(

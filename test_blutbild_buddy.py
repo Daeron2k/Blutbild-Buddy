@@ -1053,6 +1053,57 @@ class TestDedupParenthesizedName(unittest.TestCase):
             f"Enhanced description missing; got: {[f.description for f in flags]}",
         )
 
+    def _seed_unit_switch(self, db_name, latest_value):
+        """Glukose 250 mg/dl (70–100) in 2024, then ``latest_value`` mmol/l (3.9–5.6) in 2025."""
+        session = _fresh_db(db_name)
+        patient = database.get_or_create_patient(session, "UnitSwitchPatient")
+        for i, (d, value, unit, lo, hi) in enumerate((
+            (datetime(2024, 1, 1), 250.0, "mg/dl", 70.0, 100.0),
+            (datetime(2025, 1, 1), latest_value, "mmol/l", 3.9, 5.6),
+        )):
+            report = database.Report(
+                patient_id=patient.id, filename=f"unit_switch_{i}.pdf",
+                file_hash=f"unit_switch_hash_{i}", report_date=d,
+            )
+            session.add(report)
+            session.flush()
+            session.add(database.DataPoint(
+                report_id=report.id, canonical_name="Glukose (nüchtern)",
+                original_name="Glukose", value=value, unit=unit,
+                ref_low=lo, ref_high=hi, is_abnormal=value > hi or value < lo,
+            ))
+        session.commit()
+        return session
+
+    def test_old_unit_critical_does_not_flag_normal_marker(self):
+        """A critical value in the OLD unit's series must not be reported as a
+        current critical finding when the newest value (other unit) is normal."""
+        session = self._seed_unit_switch("test_dedup_unit_switch_normal.db", 5.0)
+        try:
+            from analyzer import analyze_trends
+            flags = analyze_trends(session)
+            self.assertNotIn("critical_value", {f.category for f in flags},
+                             [f.description for f in flags])
+        finally:
+            session.close()
+
+    def test_historical_extreme_uses_its_own_unit_and_range(self):
+        session = self._seed_unit_switch("test_dedup_unit_switch_high.db", 7.5)
+        try:
+            from analyzer import analyze_trends
+            flags = analyze_trends(session)
+            glu = [f for f in flags if f.description.startswith("Glukose")]
+            self.assertEqual(len(glu), 1, [f.description for f in flags])
+            desc = glu[0].description
+            # Headline: latest value in its unit/range ((7.5-5.6)/5.6 = 34%).
+            self.assertIn("7.5 mmol/l (01.01.2025, 34% über der Obergrenze)", desc)
+            # Context: the old value in ITS unit/range ((250-100)/100 = 150%),
+            # not "250.0 mmol/l, 4364% über der Obergrenze".
+            self.assertIn("Bisheriger Extremwert: 250.0 mg/dl (01.01.2024, 150% über der Obergrenze)", desc)
+            self.assertNotIn("250.0 mmol/l", desc)
+        finally:
+            session.close()
+
 
 class TestDedupDescriptionBelowRange(unittest.TestCase):
     """Regression test: below-range values on a narrow ref range must not
