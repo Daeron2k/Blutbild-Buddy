@@ -7365,6 +7365,19 @@ class TestUiBehaviourAppTest(unittest.TestCase):
         self.assertIsNotNone(fav)
         self.assertEqual(fav.value, [])
 
+    def test_patients_tab_keeps_same_named_patients_apart(self):
+        """Regression: the Patients tab keyed its pickers by display name, so two
+        patients with the same name (an older DB, or the old unchecked rename)
+        collapsed into ONE entry and rename/merge/delete hit whichever row the
+        name resolved to. The pickers select by id; both stay selectable."""
+        a = self._seed_patient(name="Doe, Jane", reports=1)
+        b = self._seed_patient(name="Doe, Jane", reports=0)  # file_hash is keyed by name
+        at = self._run_app()
+        self._assert_clean(at)
+        merge_src = next(s for s in at.selectbox if s.key == "_merge_source")
+        self.assertEqual(sorted(merge_src.options),
+                         sorted([f"Doe, Jane (#{a.id})", f"Doe, Jane (#{b.id})"]))
+
     def test_app_renders_without_patient(self):
         """Empty database: the app must render the no-patient state, not crash."""
         at = self._run_app()
@@ -8197,6 +8210,21 @@ class TestPatientIsolation(unittest.TestCase):
         fresh = self._patient("Fresh")
         self.session.commit()
         self.assertEqual(database.list_pending_uploads(self.session, fresh.id), [])
+
+    def test_rename_patient_refuses_a_name_another_patient_has(self):
+        """rename_patient is keyed by id and refuses a name that normalizes to
+        ANOTHER patient's — the duplicate would be unreachable for extraction
+        (get_or_create_patient matches name_normalized) and ambiguous in the UI."""
+        a, b = self._patient("Alice Alpha"), self._patient("Bob Beta")
+        self.session.commit()
+        self.assertEqual(database.rename_patient(self.session, b.id, "Alpha, Alice"),
+                         "duplicate")
+        self.session.refresh(b)
+        self.assertEqual(b.name, "Bob Beta")
+        # Re-spelling a patient's OWN name is not a collision.
+        self.assertEqual(database.rename_patient(self.session, a.id, "alice alpha"),
+                         "renamed")
+        self.assertEqual(database.rename_patient(self.session, 999999, "X"), "not_found")
 
     # ── Report delete / stale data-point findings ────────────────────────────
 

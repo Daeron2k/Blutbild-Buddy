@@ -2324,16 +2324,32 @@ def patient_age_years(patient, reference_date=None) -> int | None:
     return age if age >= 0 else None
 
 
-def rename_patient(session: SASession, current_name: str, new_name: str) -> bool:
-    """Rename a patient, updating all associated reports and data points."""
-    patient = session.query(Patient).filter(Patient.name == current_name).first()
-    if not patient:
-        return False
+def rename_patient(session: SASession, patient_id: int, new_name: str) -> str:
+    """Rename a patient. Returns "renamed", "not_found" or "duplicate".
+
+    Keyed by id, not by the display name: names were never unique, so a
+    name lookup could rename the wrong one of two same-named patients. A new
+    name whose normalized form already belongs to ANOTHER patient is refused
+    ("duplicate") — get_or_create_patient matches on ``name_normalized``, so a
+    second patient with the same normalized name would be unreachable for
+    extraction and indistinguishable in every picker. Merge them instead.
+    """
+    patient = session.get(Patient, patient_id)
+    if patient is None:
+        return "not_found"
+    normalized = normalize_patient_name(new_name)
+    clash = (
+        session.query(Patient.id)
+        .filter(Patient.name_normalized == normalized, Patient.id != patient_id)
+        .first()
+    )
+    if clash is not None:
+        return "duplicate"
 
     patient.name = new_name
-    patient.name_normalized = normalize_patient_name(new_name)
+    patient.name_normalized = normalized
     session.commit()
-    return True
+    return "renamed"
 
 
 def get_latest_patient_summary(session: SASession, patient_id: int):
