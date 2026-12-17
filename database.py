@@ -1197,6 +1197,12 @@ def update_data_point(session: SASession, dp_id: int, patient_id: int, *,
 
     changed: list[str] = []
 
+    # Validate EVERY field before touching the row. A rejected field returns
+    # "skipped", but an earlier field's mutation (a unit conversion rewrites
+    # value and range) would stay staged on the ORM object — and the caller's
+    # next commit in the same session (the next edited row, the risk refresh)
+    # would persist the half edit the user was told was rejected.
+    new_unit = _UNSET
     if unit is not _UNSET:
         raw_unit = "" if unit is None else str(unit)
         if raw_unit.strip():
@@ -1211,18 +1217,12 @@ def update_data_point(session: SASession, dp_id: int, patient_id: int, *,
             # value-preserving (case/spacing drift, notation variants) — the
             # same call the extractor makes, so a hand-entered 'Tsd/µl' lands
             # on '10³/µl' like an extracted one would.
-            target = _config.canonicalize_unit(dp.canonical_name, cleaned,
-                                               registry=get_registry(session))
-            if target != (clean_unit(dp.unit) or ""):
-                if not _set_dp_unit(dp, target):
-                    return {"status": "skipped",
-                            "detail": f"cannot convert to '{target}'",
-                            "changed": changed}
-                changed.append("unit")
-        elif dp.unit:
-            dp.unit = None
-            changed.append("unit")
+            new_unit = _config.canonicalize_unit(dp.canonical_name, cleaned,
+                                                 registry=get_registry(session))
+        else:
+            new_unit = None
 
+    new_range = _UNSET
     if ref_range is not _UNSET:
         low = high = None
         if isinstance(ref_range, (tuple, list)):
@@ -1235,12 +1235,9 @@ def update_data_point(session: SASession, dp_id: int, patient_id: int, *,
                     return {"status": "skipped",
                             "detail": f"could not read a range from '{raw.strip()}'",
                             "changed": changed}
-        if (dp.ref_low, dp.ref_high) != (low, high):
-            dp.ref_low = float(low) if low is not None else None
-            dp.ref_high = float(high) if high is not None else None
-            _recompute_abnormal(dp)
-            changed.append("ref_range")
+        new_range = (low, high)
 
+    new_value = _UNSET
     if value is not _UNSET:
         parsed, err = _parse_single_value(value)
         if err:
@@ -1248,8 +1245,33 @@ def update_data_point(session: SASession, dp_id: int, patient_id: int, *,
                     "detail": ("a range belongs in the reference field, not the value"
                                if err == "range_not_a_value" else "value is not a number"),
                     "changed": changed}
-        if dp.value != parsed:
-            dp.value = parsed
+        new_value = parsed
+
+    # Apply. The unit goes first (a conversion rewrites value and range, which
+    # the explicit edits below then override); _set_dp_unit leaves the row
+    # untouched when it refuses, and nothing else has been mutated yet.
+    if new_unit is not _UNSET:
+        if new_unit is not None and new_unit != (clean_unit(dp.unit) or ""):
+            if not _set_dp_unit(dp, new_unit):
+                return {"status": "skipped",
+                        "detail": f"cannot convert to '{new_unit}'",
+                        "changed": changed}
+            changed.append("unit")
+        elif new_unit is None and dp.unit:
+            dp.unit = None
+            changed.append("unit")
+
+    if new_range is not _UNSET:
+        low, high = new_range
+        if (dp.ref_low, dp.ref_high) != (low, high):
+            dp.ref_low = float(low) if low is not None else None
+            dp.ref_high = float(high) if high is not None else None
+            _recompute_abnormal(dp)
+            changed.append("ref_range")
+
+    if new_value is not _UNSET:
+        if dp.value != new_value:
+            dp.value = new_value
             _recompute_abnormal(dp)
             changed.append("value")
 

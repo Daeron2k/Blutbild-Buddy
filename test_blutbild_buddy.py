@@ -8971,6 +8971,28 @@ class TestUpdateDataPoint(unittest.TestCase):
         self.session.expire_all()
         self.assertEqual(self.dp.ref_high, 5.0)
 
+    def test_rejected_edit_leaves_no_half_mutation_for_a_later_commit(self):
+        """A unit change + an invalid field is rejected as a whole: the unit
+        conversion must not stay staged on the row, or the NEXT edit's commit in
+        the same session (the editor loops rows, then refreshes risk flags)
+        persists a converted value the user was told was rejected."""
+        self.dp.canonical_name = "Glukose (nüchtern)"
+        self.dp.value, self.dp.unit = 100.0, "mg/dl"
+        self.dp.ref_low, self.dp.ref_high = 70.0, 110.0
+        self.session.commit()
+        out = database.update_data_point(self.session, self.dp.id, self.pid,
+                                         unit="mmol/l", ref_range="unsicher")
+        self.assertEqual(out["status"], "skipped")
+        # Another row's valid edit commits the session.
+        self.foreign_dp.report.patient_id = self.pid
+        self.session.commit()
+        self.assertEqual(database.update_data_point(
+            self.session, self.foreign_dp.id, self.pid, value="2")["status"], "applied")
+        self.session.expire_all()
+        self.assertEqual((self.dp.value, self.dp.unit, self.dp.ref_low, self.dp.ref_high),
+                         (100.0, "mg/dl", 70.0, 110.0))
+        self.assertFalse(self.dp.is_corrected)
+
     # ── scoping, idempotence, findings ──────────────────────────────────
 
     def test_foreign_patient_row_rejected(self):
