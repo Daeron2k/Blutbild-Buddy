@@ -212,51 +212,72 @@ def _detect_concerning_trends(dps: list) -> list[RiskFlag]:
 
     values = [dp.DataPoint.value for dp in dps]
     latest_dp = dps[-1].DataPoint
-    latest_report_date = dps[-1].report_date
     first_val = values[0]
     last_val = values[-1]
+    net_change = last_val - first_val
 
-    # Use reference-range-aware percentage change instead of raw value change.
-    # A 2% absolute change on a 0-100 scale is less meaningful than a 20%
-    # relative change on a 4-8 scale, but being ABOVE the reference range
-    # matters more than the raw percentage delta.
+    # WHEN IS A TREND "CONCERNING"?
+    #
+    # Always required: a consistent direction — the regression slope and the
+    # net change first -> last agree in sign. The label ("steigend"/"fallend")
+    # and the percentage are both derived from that one net change, so they
+    # can no longer contradict each other (the slope used to set the label
+    # while the percentage came from first/last).
+    #
+    # Then either
+    #   A) the latest value is OUTSIDE its reference range and the series
+    #      moves further away from it (rising above the upper / falling below
+    #      the lower limit): an abnormal value that keeps getting worse; or
+    #   B) a meaningful move that involves abnormal territory: |net change| is
+    #      at least concerning_trend_pct % of the reference range width (for a
+    #      one-sided range "< 5" / "> 60": of the bound) AND some value of the
+    #      series is outside its range. The width is the scale, NOT the first
+    #      value: relative to a near-zero first value any wobble is huge
+    #      (Base Excess -1 -> -1.9 = "-90%"). B also covers a large swing back
+    #      from abnormal, which _detect_critical_values deliberately leaves to
+    #      this detector as warning-level context.
+    # A marker that only moved within its normal range is not a finding.
+    #
+    # The old test flagged any marker whose LATEST value was >= 15% of the
+    # range width away from the range centre, regardless of the change; with
+    # concerning_trend_min_points = 2 nearly every twice-measured marker got a
+    # card (CRP 0.5 -> 0.52, Natrium 143 -> 143.2, Kalium 5.0 -> 4.9).
+    slope = _compute_trend(values)
+    if abs(slope) < 1e-10 or net_change == 0 or (slope > 0) != (net_change > 0):
+        return flags
+
     ref_low = latest_dp.ref_low
     ref_high = latest_dp.ref_high
-
-    if first_val == 0:
-        if last_val == 0:
-            return flags
-        pct_change = abs(last_val) * 100
-    else:
-        pct_change = ((last_val - first_val) / abs(first_val)) * 100
-
-    # Also compute how far the latest value is from the reference range center.
-    # One-sided bounds (R3-08): use the single bound as the "center" so a trend
-    # moving away from it still registers.
     if ref_low is not None and ref_high is not None:
-        ref_center = (ref_low + ref_high) / 2
         ref_range_size = _get_range_size(ref_low, ref_high)
     elif ref_high is not None:
-        ref_center = ref_high
         ref_range_size = abs(ref_high)
     elif ref_low is not None:
-        ref_center = ref_low
         ref_range_size = abs(ref_low)
     else:
-        ref_center = None
         ref_range_size = 0
-    pct_from_center = abs(last_val - ref_center) / ref_range_size * 100 if (ref_center and ref_range_size > 0) else 0
 
-    # Flag if either the raw trend is significant OR the latest value is
-    # moving away from the reference range center by a meaningful amount
-    if abs(pct_change) < min_pct and pct_from_center < min_pct:
-        return flags
+    if ref_range_size > 0:
+        worsening_abnormal = (
+            (net_change > 0 and ref_high is not None and last_val > ref_high)
+            or (net_change < 0 and ref_low is not None and last_val < ref_low)
+        )
+        meaningful_move = (
+            abs(net_change) / ref_range_size * 100 >= min_pct
+            and any(dp.DataPoint.is_abnormal for dp in dps)
+        )
+        if not (worsening_abnormal or meaningful_move):
+            return flags
+    else:
+        # No usable reference range: nothing to measure against but the
+        # values themselves — keep the relative-change test.
+        if first_val == 0 or abs(net_change / first_val) * 100 < min_pct:
+            return flags
 
-    slope = _compute_trend(values)
-    if abs(slope) < 1e-10:
-        return flags
-
-    direction = t("risk_trend_rising") if slope > 0 else t("risk_trend_falling")
+    direction = t("risk_trend_rising") if net_change > 0 else t("risk_trend_falling")
+    # Relative change for display only; undefined for a first value of 0
+    # (the former abs(last) * 100 stand-in was a made-up number), so omit it.
+    pct_str = f" ({net_change / abs(first_val) * 100:+.0f}%)" if first_val != 0 else ""
     flags.append(RiskFlag(
         report_id=latest_dp.report_id,
         data_point_id=latest_dp.id,
@@ -264,8 +285,8 @@ def _detect_concerning_trends(dps: list) -> list[RiskFlag]:
         severity=2,
         description=(
             f"{latest_dp.canonical_name} zeigt {direction}: "
-            f"von {first_val:.1f} auf {last_val:.1f} {latest_dp.unit or ''} "
-            f"({pct_change:+.0f}%)."
+            f"von {first_val:.1f} auf {last_val:.1f} {latest_dp.unit or ''}"
+            f"{pct_str}."
         ),
     ))
     return flags

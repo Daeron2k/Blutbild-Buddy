@@ -2202,6 +2202,65 @@ class TestAnalyzerPrimitives(unittest.TestCase):
         trend = _compute_trend([10.0])
         self.assertEqual(trend, 0.0)
 
+    @staticmethod
+    def _trend_rows(name, values, lo, hi, unit="mmol/l"):
+        """(DataPoint, report_date)-shaped rows as _detect_concerning_trends gets them."""
+        from types import SimpleNamespace
+        rows = []
+        for i, v in enumerate(values):
+            dp = SimpleNamespace(
+                id=i + 1, report_id=i + 1, canonical_name=name, value=v, unit=unit,
+                ref_low=lo, ref_high=hi,
+                is_abnormal=(hi is not None and v > hi) or (lo is not None and v < lo),
+            )
+            rows.append(SimpleNamespace(DataPoint=dp, report_date=datetime(2020 + i, 1, 1)))
+        return rows
+
+    def test_concerning_trend_ignores_small_in_range_moves(self):
+        """Stable in-range values must not become 'concerning' trends just
+        because the latest value sits away from the range centre."""
+        from analyzer import _detect_concerning_trends
+        cases = [
+            ("CRP", [0.5, 0.52], None, 5.0),           # one-sided range
+            ("Natrium", [143.0, 143.2], 135.0, 145.0),
+            ("Kalium", [5.0, 4.9], 3.5, 5.1),           # toward normal
+            ("Base Excess", [-1.0, -1.9], -2.0, 2.0),   # near-zero first value
+        ]
+        for name, values, lo, hi in cases:
+            with self.subTest(name=name):
+                self.assertEqual(_detect_concerning_trends(self._trend_rows(name, values, lo, hi)), [])
+
+    def test_concerning_trend_flags_meaningful_abnormal_trend(self):
+        from analyzer import _detect_concerning_trends
+        flags = _detect_concerning_trends(
+            self._trend_rows("Vitamin D (25-OH)", [35, 28, 22, 18, 15, 12], 30, 100, "ng/ml"))
+        self.assertEqual(len(flags), 1)
+        self.assertEqual(flags[0].category, "concerning_trend")
+        self.assertIn("fallend: von 35.0 auf 12.0 ng/ml (-66%)", flags[0].description)
+        # Already above a one-sided limit and still rising: concerning even
+        # though the move is small relative to the bound (15 / 130 = 12%).
+        flags = _detect_concerning_trends(
+            self._trend_rows("LDL-Cholesterin", [140, 145, 150, 152, 154, 155], None, 130, "mg/dl"))
+        self.assertEqual(len(flags), 1)
+        self.assertIn("steigend: von 140.0 auf 155.0 mg/dl (+11%)", flags[0].description)
+
+    def test_concerning_trend_label_and_pct_agree(self):
+        """Label came from the regression slope, the % from first/last: for
+        10, 1, 30, 9 that printed 'steigend ... (-10%)'. A series whose slope
+        and net change disagree has no consistent direction -> no flag."""
+        from analyzer import _detect_concerning_trends
+        flags = _detect_concerning_trends(self._trend_rows("CRP", [10, 1, 30, 9], None, 5.0, "mg/l"))
+        self.assertEqual(flags, [])
+
+    def test_concerning_trend_zero_first_value_has_no_fake_pct(self):
+        """A first value of 0 used to yield pct = abs(last) * 100 (a made-up
+        figure); the relative change is undefined, so it is omitted."""
+        from analyzer import _detect_concerning_trends
+        flags = _detect_concerning_trends(self._trend_rows("Troponin T", [0.0, 0.5], None, 0.014, "ng/ml"))
+        self.assertEqual(len(flags), 1)
+        self.assertIn("steigend: von 0.0 auf 0.5 ng/ml.", flags[0].description)
+        self.assertNotIn("%", flags[0].description)
+
 class TestFindBiomarkerInfo(unittest.TestCase):
     """Tests for database helper functions."""
 
