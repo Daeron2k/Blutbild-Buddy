@@ -2067,6 +2067,28 @@ class TestDetectMissingMarkers(unittest.TestCase):
         flags = _detect_missing_markers(self.session, patient.id, datetime(2025, 6, 1))
         self.assertEqual(len(flags), 0)
 
+    def test_marker_only_in_undated_report_no_crash(self):
+        """A required marker whose only measurement sits in an undated report
+        (report_date=None, e.g. no date found by the LLM) must neither crash
+        (``datetime - None`` TypeError aborted the whole risk refresh) nor be
+        flagged as overdue — its age is unknown."""
+        from analyzer import _detect_missing_markers
+        patient = database.get_or_create_patient(self.session, 'UndatedMarker')
+        undated = database.Report(
+            patient_id=patient.id, filename='undated.pdf',
+            file_hash='undated_hash', report_date=None,
+        )
+        self.session.add(undated)
+        self.session.flush()
+        self.session.add(database.DataPoint(
+            report_id=undated.id, canonical_name='Kreatinin',
+            original_name='Kreatinin', value=1.0, unit='mg/dl',
+            ref_low=None, ref_high=None, is_abnormal=False,
+        ))
+        self.session.commit()
+        flags = _detect_missing_markers(self.session, patient.id, datetime(2025, 6, 1))
+        self.assertFalse(any('Kreatinin' in f.description for f in flags))
+
 
 class TestAnalyzerPrimitives(unittest.TestCase):
     """Tests for analyzer primitive functions."""

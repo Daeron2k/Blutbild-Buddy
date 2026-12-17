@@ -843,8 +843,14 @@ def _detect_missing_markers(
         if value is None:
             continue
 
+        # Latest measurement comes from an undated report (no date found by
+        # the LLM or in the filename) — its age is unknown, so we cannot claim
+        # it is overdue. Skip instead of crashing on ``datetime - None``.
+        if rpt_date is None:
+            continue
+
         # Marker was measured within the lookback period — OK
-        if rpt_date is not None and (latest_report_date - rpt_date).days <= lookback_days:
+        if (latest_report_date - rpt_date).days <= lookback_days:
             continue
 
         # Marker hasn't been tested in too long
