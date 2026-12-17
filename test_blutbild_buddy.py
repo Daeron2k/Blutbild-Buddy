@@ -7965,6 +7965,53 @@ class TestPatientIsolation(unittest.TestCase):
         self.assertEqual([p.filename for p in database.list_pending_uploads(self.session, b.id)],
                          ["b.pdf"])
 
+    def test_upload_never_overwrites_a_different_file(self):
+        """REGRESSION: uploads went to reports_input/<original name> and silently
+        replaced an existing file — patient B's generic ``Befund.pdf`` overwrote
+        patient A's, so A's next reprocess re-extracted B's document into A.
+        A different file now gets a free name; identical content reuses its name."""
+        import streamlit as st
+        from ui.helpers import _handle_file_upload
+
+        class _Upload:
+            def __init__(self, name, data):
+                self.name, self._data, self.size = name, data, len(data)
+
+            def read(self):
+                return self._data
+
+        a, b = self._patient("Alice"), self._patient("Bob")
+        # A report row whose PDF is gone still owns its name.
+        self._report(a, "Alt.pdf", "hash_of_old_alt")
+        reports_dir = Path(tempfile.mkdtemp(prefix="bb_upload_"))
+
+        def upload(patient, name, data):
+            st.session_state["_uploaded_pdfs"] = [_Upload(name, data)]
+            _handle_file_upload(patient.id)
+
+        try:
+            with patch.object(config, "REPORTS_DIR", str(reports_dir)):
+                upload(a, "Befund.pdf", b"%PDF alice")
+                upload(b, "Befund.pdf", b"%PDF bob")
+                upload(b, "Befund.pdf", b"%PDF bob")  # identical re-upload
+                upload(a, "Alt.pdf", b"%PDF new alt")
+        finally:
+            for k in ("_uploaded_pdfs", "_files_uploaded", "_pending_queued_count"):
+                st.session_state.pop(k, None)
+
+        self.assertEqual((reports_dir / "Befund.pdf").read_bytes(), b"%PDF alice")
+        self.assertEqual((reports_dir / "Befund (2).pdf").read_bytes(), b"%PDF bob")
+        self.assertFalse((reports_dir / "Befund (3).pdf").exists())
+        self.assertFalse((reports_dir / "Alt.pdf").exists())
+        self.assertEqual((reports_dir / "Alt (2).pdf").read_bytes(), b"%PDF new alt")
+        # The patient binding uses the stored name.
+        self.assertEqual(
+            sorted(p.filename for p in database.list_pending_uploads(self.session, a.id)),
+            ["Alt (2).pdf", "Befund.pdf"])
+        self.assertEqual(
+            [p.filename for p in database.list_pending_uploads(self.session, b.id)],
+            ["Befund (2).pdf"])
+
     def test_process_new_pdfs_forces_selected_patient(self):
         """A patient-scoped run processes ONLY that patient's pending uploads and
         files the report under the uploader — the name read off the PDF is ignored."""
