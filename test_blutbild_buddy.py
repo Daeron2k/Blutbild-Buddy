@@ -4259,9 +4259,12 @@ class TestReprocessPdfs(unittest.TestCase):
             if p.exists():
                 p.unlink()
         self.session.commit()
+        # The real hash of the file on disk: reprocess only re-extracts a
+        # report whose PDF is still the one it was extracted from.
         report = database.Report(
             patient_id=self.patient.id, filename="reproc.pdf",
-            file_hash="reproc_hash_1", report_date=datetime(2025, 1, 1),
+            file_hash=file_hash(self.pdf_dir / "reproc.pdf"),
+            report_date=datetime(2025, 1, 1),
         )
         self.session.add(report)
         self.session.flush()
@@ -4563,6 +4566,53 @@ class TestReprocessPdfs(unittest.TestCase):
         self.assertEqual(dps[0].ref_low, 99.0)  # never re-extracted
         self.assertNotIn("other.pdf", stored.result_text or "")
 
+    def test_reprocess_same_filename_other_patient_untouched(self):
+        """REGRESSION: a filename is not a report identity.
+
+        Uploads share ``reports_input/``, so another patient's upload named
+        ``reproc.pdf`` used to overwrite this patient's file. Reprocessing then
+        deleted BOTH patients' ``reproc.pdf`` rows (no patient filter) and
+        re-extracted the other patient's PDF into this patient. Now the file on
+        disk must still match the report's hash, and only this patient's rows
+        are touched.
+        """
+        own = self.session.query(database.Report).filter(
+            database.Report.filename == "reproc.pdf").first()
+        own.file_hash = "overwritten_hash"  # the file on disk is no longer ours
+        other_patient = database.get_or_create_patient(self.session, "SameNameOwner")
+        theirs = database.Report(
+            patient_id=other_patient.id, filename="reproc.pdf",
+            file_hash=file_hash(self.pdf_dir / "reproc.pdf"),
+            report_date=datetime(2024, 5, 1),
+        )
+        self.session.add(theirs)
+        self.session.flush()
+        self.session.add(database.DataPoint(
+            report_id=theirs.id, canonical_name="Z", original_name="Z",
+            value=7.0, unit="mg/l", ref_low=99.0, ref_high=100.0,
+        ))
+        self.session.commit()
+        own_id, theirs_id = own.id, theirs.id
+
+        job = self._run_reprocess(patient_id=self.patient.id)
+        self.session.expire_all()
+        stored = database.get_llm_job(self.session, job.id)
+
+        # The other patient's report and data are untouched.
+        r = self.session.get(database.Report, theirs_id)
+        self.assertIsNotNone(r)
+        self.assertEqual(r.patient_id, other_patient.id)
+        dps = self.session.query(database.DataPoint).filter(
+            database.DataPoint.report_id == theirs_id).all()
+        self.assertEqual([(d.canonical_name, d.ref_low) for d in dps], [("Z", 99.0)])
+        # This patient's report is kept as it was, not replaced by their PDF.
+        mine = self.session.query(database.Report).filter(
+            database.Report.patient_id == self.patient.id).all()
+        self.assertEqual([m.id for m in mine], [own_id])
+        dps = self.session.query(database.DataPoint).filter(
+            database.DataPoint.report_id == own_id).all()
+        self.assertEqual([(d.canonical_name, d.ref_low) for d in dps], [("A", 0.5)])
+        self.assertIn("ersetzt", stored.error or stored.result_text or "")
 
 class TestDataQualityParsing(unittest.TestCase):
     """llm_client._parse_findings + per-biomarker / duplicate-check handling."""
