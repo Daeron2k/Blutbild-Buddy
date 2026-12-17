@@ -9,6 +9,19 @@ from database import Patient, Report, DataPoint, RiskFlag, ReportArtifact, norma
 from translations import t
 
 
+def _measured_at():
+    """SQL expression for WHEN a value was measured.
+
+    A multi-column report prints several result series (draw dates) in one
+    document; each value then carries its own ``DataPoint.result_date`` while
+    ``Report.report_date`` is the same for all of them. Ordering by the report
+    date alone made "latest" an arbitrary pick among those columns, so an
+    older critical column could headline a card although the newer column is
+    normal. Fall back to the report date for ordinary single-column reports.
+    """
+    return func.coalesce(DataPoint.result_date, Report.report_date)
+
+
 def _compute_trend(values: list[float]) -> float:
     if len(values) < 2:
         return 0.0
@@ -379,14 +392,16 @@ def _dedup_by_biomarker(flags: list[RiskFlag], session: SASession, max_flags: in
     dps_by_patient_name: dict[tuple[int, str], list] = {}
     for pid in patient_ids:
         rows = (
-            session.query(DataPoint, Report.report_date)
+            # ``report_date`` on these rows is the MEASUREMENT date (see
+            # _measured_at), so multi-column reports order by draw date.
+            session.query(DataPoint, _measured_at().label("report_date"))
             .join(Report)
             .filter(
                 DataPoint.value.isnot(None),
                 DataPoint.is_disabled == False,  # noqa: E712
                 Report.patient_id == pid,
             )
-            .order_by(Report.report_date)
+            .order_by(_measured_at(), DataPoint.id)
             .all()
         )
         for row in rows:
@@ -416,7 +431,7 @@ def _dedup_by_biomarker(flags: list[RiskFlag], session: SASession, max_flags: in
                 dp = dp_map[flag.data_point_id]
                 if patient_id is None:
                     patient_id = dp.report.patient_id
-                dp_date = dp.report.report_date
+                dp_date = dp.result_date or dp.report.report_date
                 if latest_report_date is None or (dp_date is not None and dp_date > latest_report_date):
                     latest_report_date = dp_date
 
@@ -558,7 +573,7 @@ def _get_biomarker_latest(session: SASession, patient_id: int, canonical_name: s
             DataPoint.is_disabled == False,  # noqa: E712
             Report.patient_id == patient_id,
         )
-        .order_by(Report.report_date.desc())
+        .order_by(_measured_at().desc(), DataPoint.id.desc())
         .first()
     )
     if result:
@@ -961,7 +976,10 @@ def _analyze_patient(session: SASession, patient: Patient) -> list[RiskFlag]:
 
     for lname, lunit in biomarker_groups:
         dps = (
-            session.query(DataPoint, Report.report_date)
+            # ``report_date`` here is the measurement date (_measured_at): the
+            # detectors' "latest" must be the newest result column of a
+            # multi-column report, not an arbitrary one.
+            session.query(DataPoint, _measured_at().label("report_date"))
             .join(Report)
             .filter(
                 func.lower(DataPoint.canonical_name) == lname,
@@ -970,7 +988,7 @@ def _analyze_patient(session: SASession, patient: Patient) -> list[RiskFlag]:
                 DataPoint.is_disabled == False,  # noqa: E712
                 Report.patient_id == patient.id,
             )
-            .order_by(Report.report_date.asc())
+            .order_by(_measured_at().asc(), DataPoint.id.asc())
             .all()
         )
 
@@ -1128,7 +1146,7 @@ def _build_findings_with_context(session: SASession, flags: list[RiskFlag]) -> l
         session.query(
             Report.patient_id,
             DataPoint.canonical_name,
-            Report.report_date,
+            _measured_at(),
             DataPoint.value,
             DataPoint.unit,
             DataPoint.ref_low,

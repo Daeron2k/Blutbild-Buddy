@@ -1151,6 +1151,38 @@ class TestDedupDescriptionBelowRange(unittest.TestCase):
         finally:
             session.close()
 
+    def test_multi_column_report_latest_is_newest_result_date(self):
+        """One report with two result columns: the newer column (by
+        DataPoint.result_date) is the current value. Ordering only by
+        Report.report_date made the older critical column the headline."""
+        session = _fresh_db("test_dedup_multicolumn.db")
+        try:
+            patient = database.get_or_create_patient(session, "MultiColumnPatient")
+            report = database.Report(
+                patient_id=patient.id, filename="multi.pdf",
+                file_hash="multi_hash_1", report_date=datetime(2025, 5, 2),
+            )
+            session.add(report)
+            session.flush()
+            for value, rdate in ((6.8, datetime(2025, 5, 1)), (4.5, datetime(2025, 5, 2))):
+                session.add(database.DataPoint(
+                    report_id=report.id, canonical_name="Kalium",
+                    original_name="Kalium", value=value, unit="mmol/l",
+                    ref_low=3.5, ref_high=5.1, is_abnormal=value > 5.1,
+                    result_date=rdate,
+                ))
+            session.commit()
+            from analyzer import analyze_trends
+            flags = analyze_trends(session)
+            self.assertNotIn("critical_value", {f.category for f in flags})
+            k_flags = [f for f in flags if f.description.startswith("Kalium")]
+            self.assertEqual(len(k_flags), 1, [f.description for f in flags])
+            desc = k_flags[0].description
+            self.assertTrue(desc.startswith("Kalium: 4.5 mmol/l (02.05.2025, im Bereich)"), desc)
+            self.assertIn("Bisheriger Extremwert: 6.8 mmol/l (01.05.2025", desc)
+        finally:
+            session.close()
+
     def test_extract_display_name_formats(self):
         from analyzer import _extract_display_name
         self.assertEqual(
