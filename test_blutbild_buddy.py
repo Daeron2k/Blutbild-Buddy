@@ -4614,6 +4614,40 @@ class TestReprocessPdfs(unittest.TestCase):
         self.assertEqual([(d.canonical_name, d.ref_low) for d in dps], [("A", 0.5)])
         self.assertIn("ersetzt", stored.error or stored.result_text or "")
 
+    def test_reprocess_keeps_other_patients_risk_flags(self):
+        """REGRESSION: the risk refresh after a reprocess is patient-scoped.
+
+        An unscoped refresh_risk_flags deleted and rebuilt every patient's
+        flags, dropping the other patient's LLM explanations.
+        """
+        other_patient = database.get_or_create_patient(self.session, "FlagOwner")
+        other = database.Report(
+            patient_id=other_patient.id, filename="other.pdf",
+            file_hash="other_hash_flags", report_date=datetime(2024, 5, 1),
+        )
+        self.session.add(other)
+        self.session.flush()
+        dp = database.DataPoint(
+            report_id=other.id, canonical_name="Ferritin", original_name="Ferritin",
+            value=900.0, unit="ng/ml", ref_low=30.0, ref_high=400.0, is_abnormal=True,
+        )
+        self.session.add(dp)
+        self.session.flush()
+        self.session.add(database.RiskFlag(
+            report_id=other.id, data_point_id=dp.id, category="out-of-range",
+            severity=3, rank=1, description="Ferritin hoch",
+            explanation="LLM-Erklaerung"))
+        self.session.commit()
+        other_id = other.id
+
+        job = self._run_reprocess(patient_id=self.patient.id)
+        self.session.expire_all()
+        self.assertEqual(database.get_llm_job(self.session, job.id).status, "done")
+        flags = self.session.query(database.RiskFlag).filter(
+            database.RiskFlag.report_id == other_id).all()
+        self.assertEqual([(f.description, f.explanation) for f in flags],
+                         [("Ferritin hoch", "LLM-Erklaerung")])
+
 class TestDataQualityParsing(unittest.TestCase):
     """llm_client._parse_findings + per-biomarker / duplicate-check handling."""
 

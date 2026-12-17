@@ -978,7 +978,10 @@ def _job_reprocess_pdfs(session, cfg, lang, params):
     n_risks = 0
     if processed:
         try:
-            n_risks = refresh_risk_flags(session, _build_client(), lang=lang)
+            # Scoped like _job_process_pdfs: a global refresh would delete and
+            # rebuild every other patient's flags (and their LLM explanations).
+            n_risks = refresh_risk_flags(session, _build_client(), lang=lang,
+                                         patient_id=patient_id)
         except Exception as e:
             errors.append(f"{t('error_risk_flags', lang=lang)}: {e}")
 
