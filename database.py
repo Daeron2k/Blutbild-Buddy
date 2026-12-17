@@ -2161,6 +2161,47 @@ def delete_patient(session: SASession, patient_id: int, delete_pdf_files: bool =
     return counts
 
 
+def delete_report(session: SASession, report_id: int, patient_id: int) -> str | None:
+    """Delete one of ``patient_id``'s reports with its measurements and findings.
+
+    Returns the deleted report's filename, or None when no such report belongs
+    to that patient. Besides the report-keyed children (data points, risk
+    flags, artifacts) this removes the data-quality findings about the report:
+    those raised on it (``report_id``) and pending data-point findings of the
+    same patient that name one of its measurements (the on-demand check stores
+    ``report_id=NULL``). Left behind, a finding keeps bare data-point ids that
+    SQLite hands out again — accepting it would rewrite whatever row inherits
+    the id, possibly another patient's.
+    """
+    report = session.query(Report).filter(
+        Report.id == report_id, Report.patient_id == patient_id).first()
+    if report is None:
+        return None
+    filename = report.filename
+    dp_ids = {str(i) for (i,) in session.query(DataPoint.id)
+              .filter(DataPoint.report_id == report_id).all()}
+    session.query(DataQualityFinding).filter(
+        DataQualityFinding.report_id == report_id).delete(synchronize_session=False)
+    if dp_ids:
+        for f in (session.query(DataQualityFinding)
+                  .filter(DataQualityFinding.patient_id == patient_id,
+                          DataQualityFinding.target_type == "data_point",
+                          DataQualityFinding.status == "pending")
+                  .all()):
+            try:
+                ids = json.loads(f.data_point_ids) if f.data_point_ids else []
+            except (json.JSONDecodeError, TypeError):
+                continue
+            if dp_ids & {str(i) for i in ids}:
+                session.delete(f)
+    for model in (RiskFlag, DataPoint, ReportArtifact):
+        session.query(model).filter(model.report_id == report_id).delete(
+            synchronize_session=False)
+    session.query(Report).filter(Report.id == report_id).delete(synchronize_session=False)
+    session.commit()
+    return filename
+
+
 # ── Pending uploads (uploaded PDFs bound to a patient — see ui/tabs/reports.py)
 
 def add_pending_upload(session: SASession, filename: str, patient_id: int) -> bool:
@@ -3154,6 +3195,31 @@ def _value_implausible_under_old_unit(dp: DataPoint, old_unit: str, new_unit: st
     return True
 
 
+def _finding_data_points_owned(session: SASession, finding: DataQualityFinding,
+                               ids: list) -> list[DataPoint]:
+    """The DataPoints among ``ids`` that really belong to ``finding``, in id order.
+
+    A finding stores bare data-point ids, and SQLite reuses ids once their rows
+    are deleted (a report delete or reprocess). An id is only honoured when its
+    row sits in a report of ``finding.patient_id`` — and in ``finding.report_id``
+    when the finding names one — so a stale finding can never touch a row that
+    inherited the id, least of all another patient's. Foreign or missing ids
+    are dropped.
+    """
+    dps = []
+    for i in ids:
+        dp = session.get(DataPoint, i)
+        if dp is None:
+            continue
+        if finding.report_id is not None and dp.report_id != finding.report_id:
+            continue
+        report = session.get(Report, dp.report_id)
+        if report is None or report.patient_id != finding.patient_id:
+            continue
+        dps.append(dp)
+    return dps
+
+
 def _apply_data_point_fix(session: SASession, finding: DataQualityFinding, params: dict) -> tuple[bool, str]:
     """Apply a data-point-level fix. Returns (ok, detail). No commit.
 
@@ -3174,8 +3240,7 @@ def _apply_data_point_fix(session: SASession, finding: DataQualityFinding, param
         ids = json.loads(finding.data_point_ids) if finding.data_point_ids else []
     except (json.JSONDecodeError, TypeError):
         return False, "invalid data_point_ids"
-    dps = [session.get(DataPoint, i) for i in ids]
-    dps = [d for d in dps if d is not None]
+    dps = _finding_data_points_owned(session, finding, ids)
     if not dps:
         return False, "no matching data points (already removed?)"
 

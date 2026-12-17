@@ -8198,6 +8198,70 @@ class TestPatientIsolation(unittest.TestCase):
         self.session.commit()
         self.assertEqual(database.list_pending_uploads(self.session, fresh.id), [])
 
+    # ── Report delete / stale data-point findings ────────────────────────────
+
+    def _dp_finding(self, patient, report_id, dp):
+        f = database.DataQualityFinding(
+            patient_id=patient.id, category="value", target_type="data_point",
+            biomarker=dp.canonical_name, report_id=report_id,
+            data_point_ids=json.dumps([dp.id]), description="d",
+            action="disable_value", params_json="{}", status="pending")
+        self.session.add(f)
+        self.session.commit()
+        return f
+
+    def test_delete_report_removes_its_findings(self):
+        """A deleted report's findings go with it — both the ones raised on the
+        report and the on-demand check's (report_id NULL) that name one of its
+        measurements. Another report's finding stays."""
+        a = self._patient("Alice")
+        r1, r2 = self._report(a, "1.pdf", "h1"), self._report(a, "2.pdf", "h2")
+        dp1, dp2 = self._dp(r1, "CRP", 5.0, "mg/l"), self._dp(r2, "CRP", 6.0, "mg/l")
+        on_report = self._dp_finding(a, r1.id, dp1).id
+        from_check = self._dp_finding(a, None, dp1).id
+        other = self._dp_finding(a, r2.id, dp2).id
+        r1_id = r1.id
+
+        self.assertEqual(database.delete_report(self.session, r1_id, a.id), "1.pdf")
+
+        self.session.expire_all()
+        remaining = {f.id for f in self.session.query(database.DataQualityFinding).all()}
+        self.assertNotIn(on_report, remaining)
+        self.assertNotIn(from_check, remaining)
+        self.assertIn(other, remaining)
+        self.assertIsNone(self.session.get(database.Report, r1_id))
+        self.assertEqual(self.session.query(database.DataPoint)
+                         .filter(database.DataPoint.report_id == r1_id).count(), 0)
+
+    def test_delete_report_refuses_other_patients_report(self):
+        a, b = self._patient("Alice"), self._patient("Bob")
+        rb = self._report(b, "b.pdf", "hb")
+        self.assertIsNone(database.delete_report(self.session, rb.id, a.id))
+        self.assertIsNotNone(self.session.get(database.Report, rb.id))
+
+    def test_stale_finding_cannot_touch_reused_data_point_id(self):
+        """A finding left behind by an old delete (an existing DB) must not apply
+        to the row that inherited its data-point id — here Bob's."""
+        a, b = self._patient("Alice"), self._patient("Bob")
+        ra = self._report(a, "a.pdf", "ha")
+        dp_a = self._dp(ra, "CRP", 5.0, "mg/l")
+        finding_id = self._dp_finding(a, ra.id, dp_a).id
+        old_id = dp_a.id
+        # The pre-fix delete path: rows gone, finding left pending.
+        self.session.query(database.DataPoint).filter(
+            database.DataPoint.report_id == ra.id).delete()
+        self.session.delete(ra)
+        self.session.commit()
+        rb = self._report(b, "b.pdf", "hb")
+        dp_b = self._dp(rb, "Kalium", 6.8, "mmol/l")
+        self.assertEqual(dp_b.id, old_id)  # SQLite reused the id
+
+        out = database.apply_data_quality_finding(self.session, finding_id)
+
+        self.assertEqual(out["status"], "skipped")
+        self.session.refresh(dp_b)
+        self.assertFalse(dp_b.is_disabled)
+
     # ── LLM job listing / kind lock scoping ──────────────────────────────────
 
     def test_llm_job_listing_scoped(self):
