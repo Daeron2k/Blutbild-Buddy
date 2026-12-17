@@ -8165,6 +8165,39 @@ class TestPatientIsolation(unittest.TestCase):
         self.assertEqual(counts["pdf_files_deleted"], 1)
         self.assertEqual(counts["pdf_files_kept"], 1)
 
+    def test_merge_patients_rehomes_every_patient_keyed_row(self):
+        """merge_patients must move EVERY patient-keyed row, not only reports.
+
+        Pending uploads, findings and jobs left on the deleted source id were
+        inherited by the next patient created (SQLite reuses the highest
+        rowid): "process all" would extract the source's queued PDF into a
+        stranger, and their findings/job history showed up there too.
+        """
+        tgt, src = self._patient("Target"), self._patient("Source")
+        rs = self._report(src, "s.pdf", "h_s")
+        self.session.add(database.DataQualityFinding(
+            patient_id=src.id, category="unit", target_type="registry",
+            biomarker="CRP", report_id=rs.id, description="d"))
+        database.add_pending_upload(self.session, "queued.pdf", src.id)
+        database.create_llm_job(self.session, "backfill", "job", patient_id=src.id)
+        self.session.commit()
+        src_id = src.id
+
+        database.merge_patients(self.session, src_id, tgt.id)
+
+        for model in (database.PendingUpload, database.DataQualityFinding,
+                      database.LlmJob):
+            self.assertEqual(
+                self.session.query(model).filter(model.patient_id == src_id).count(), 0,
+                f"{model.__tablename__} still points at the merged-away source")
+            self.assertEqual(
+                self.session.query(model).filter(model.patient_id == tgt.id).count(), 1,
+                f"{model.__tablename__} row did not move to the target")
+        # A brand-new patient reusing the source's rowid inherits nothing.
+        fresh = self._patient("Fresh")
+        self.session.commit()
+        self.assertEqual(database.list_pending_uploads(self.session, fresh.id), [])
+
     # ── LLM job listing / kind lock scoping ──────────────────────────────────
 
     def test_llm_job_listing_scoped(self):

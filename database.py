@@ -1933,7 +1933,8 @@ def merge_patients(session: SASession, source_patient_id: int, target_patient_id
     """Merge source patient into target patient.
 
     Moves all reports (and their data points + risk flags) from source to target,
-    re-points the source's LLM summaries and biomarker info onto the target, then
+    re-points every other patient-keyed row (summaries, biomarker info, chats,
+    pending uploads, data-quality findings, LLM jobs) onto the target, then
     deletes the source patient row.
 
     Returns a dict with merge stats: { 'reports_moved': int, 'dps_moved': int,
@@ -2006,6 +2007,16 @@ def merge_patients(session: SASession, source_patient_id: int, target_patient_id
         else:
             info.patient_id = target_patient_id
             infos_moved += 1
+
+    # Every remaining patient-keyed table moves too. Left behind, these rows
+    # point at the deleted source id — and SQLite reuses the highest rowid, so
+    # the NEXT patient created would inherit the source's pending uploads
+    # ("process all" would extract them into the wrong person), its data-quality
+    # findings and its job history. Findings keep their report/data-point ids,
+    # which stay valid because the reports above were moved in place.
+    for model in (PendingUpload, DataQualityFinding, LlmJob):
+        session.query(model).filter(model.patient_id == source_patient_id).update(
+            {model.patient_id: target_patient_id}, synchronize_session="fetch")
 
     # Inherit demographics from the source when the target has none — the
     # merged data belongs to one physical person, and silently losing the
