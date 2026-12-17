@@ -4648,6 +4648,35 @@ class TestReprocessPdfs(unittest.TestCase):
         self.assertEqual([(f.description, f.explanation) for f in flags],
                          [("Ferritin hoch", "LLM-Erklaerung")])
 
+    def test_reprocess_success_keeps_and_regenerates_summary(self):
+        """REGRESSION: a successful reprocess deleted the summaries tied to the
+        re-extracted reports and never replaced them (only a failure restored
+        them). The old summary is now re-linked and a fresh one generated."""
+        report = self.session.query(database.Report).filter(
+            database.Report.filename == "reproc.pdf").first()
+        self.session.query(database.PatientSummary).filter(
+            database.PatientSummary.patient_id == self.patient.id).delete()
+        self.session.add(database.PatientSummary(
+            patient_id=self.patient.id, report_id=report.id,
+            summary_text="alte Zusammenfassung", created_at=datetime(2020, 1, 1)))
+        self.session.commit()
+
+        job = self._run_reprocess(patient_id=self.patient.id)
+        self.session.expire_all()
+        self.assertEqual(database.get_llm_job(self.session, job.id).status, "done")
+        new_report = self.session.query(database.Report).filter(
+            database.Report.filename == "reproc.pdf").first()
+        sums = self.session.query(database.PatientSummary).filter(
+            database.PatientSummary.patient_id == self.patient.id).all()
+        texts = {ps.summary_text: ps.report_id for ps in sums}
+        # The old summary survives, linked to the new report row …
+        self.assertEqual(texts.get("alte Zusammenfassung"), new_report.id)
+        # … and a fresh one (the mocked LLM answers "{}") is the latest.
+        self.assertEqual(len(sums), 2)
+        latest = database.get_latest_patient_summary(self.session, self.patient.id)
+        self.assertEqual(latest.summary_text, "{}")
+
+
 class TestDataQualityParsing(unittest.TestCase):
     """llm_client._parse_findings + per-biomarker / duplicate-check handling."""
 

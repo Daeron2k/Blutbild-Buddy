@@ -378,6 +378,28 @@ def _gather_summary_data(session, patient):
     return recent_data, historical_data, risk_data, profile, artifacts
 
 
+def _auto_summary(session, patient_id: int, lang: str, errors: list[str]):
+    """Regenerate ``patient_id``'s health summary after new extraction data.
+
+    Failures are appended to ``errors`` instead of raising — the extraction
+    itself already succeeded and is committed.
+    """
+    p = session.query(Patient).filter(Patient.id == patient_id).first()
+    if not p:
+        return
+    try:
+        llm = _build_client()
+        recent, historical, risks, profile, artifacts = _gather_summary_data(session, p)
+        text = generate_patient_summary(
+            llm, p.name, recent, historical, risks, lang, profile=profile,
+            artifacts=artifacts,
+        )
+        if text:
+            _save_patient_summary(session, p.id, text)
+    except Exception as e:
+        errors.append(f"{t('warning_summary_failed', lang=lang)}: {e}")
+
+
 def _job_process_pdfs(session, cfg, lang, params):
     def progress(msg, pct):
         _update_progress(session, getattr(_current_job_id_var, "job_id", None), msg, pct)
@@ -409,19 +431,7 @@ def _job_process_pdfs(session, cfg, lang, params):
 
     # Auto-generate the health summary for the patient selected at submit time.
     if processed and patient_id is not None:
-        p = session.query(Patient).filter(Patient.id == patient_id).first()
-        if p:
-            try:
-                llm = _build_client()
-                recent, historical, risks, profile, artifacts = _gather_summary_data(session, p)
-                text = generate_patient_summary(
-                    llm, p.name, recent, historical, risks, lang, profile=profile,
-                    artifacts=artifacts,
-                )
-                if text:
-                    _save_patient_summary(session, p.id, text)
-            except Exception as e:
-                errors.append(f"{t('warning_summary_failed', lang=lang)}: {e}")
+        _auto_summary(session, patient_id, lang, errors)
 
     if processed and not errors:
         return "success", t("msg_processed", lang=lang, file_list=", ".join(processed), n=n_risks)
@@ -962,6 +972,21 @@ def _job_reprocess_pdfs(session, cfg, lang, params):
     # before the abort exist now and must not sit there un-corrected.
     corrections_reapplied, corrections_lost = _reapply_corrections(
         session, before.get("corrected", {}))
+    # Summaries tied to the re-extracted reports were deleted with them (their
+    # report_id would dangle). Re-link the snapshotted ones to the new rows so a
+    # successful (or aborted) reprocess never loses them — only a failure used
+    # to put them back, via _restore_reports.
+    for h in processed_hashes:
+        r = session.query(Report).filter(Report.file_hash == h).first()
+        if r is None:
+            continue
+        for ps in before["reports"][h]["summaries"]:
+            session.add(PatientSummary(
+                patient_id=r.patient_id, report_id=r.id,
+                summary_text=ps["summary_text"], created_at=ps["created_at"],
+            ))
+    if processed_hashes:
+        session.commit()
 
     if is_job_aborted():
         # Partial results are kept; the reports we had deleted but not yet
@@ -984,6 +1009,10 @@ def _job_reprocess_pdfs(session, cfg, lang, params):
                                          patient_id=patient_id)
         except Exception as e:
             errors.append(f"{t('error_risk_flags', lang=lang)}: {e}")
+    # The data changed, so regenerate the health summary like _job_process_pdfs
+    # does after an upload (the re-linked old one stays as history/fallback).
+    if processed and patient_id is not None:
+        _auto_summary(session, patient_id, lang, errors)
 
     # Diff over every snapshotted PDF that we touched (processed OR restored),
     # so a restored report is compared against itself (no changes) instead of
