@@ -613,6 +613,30 @@ class TestAnalyzerExtended(unittest.TestCase):
             0,
         )
 
+    def test_artifacts_with_common_prefix_are_not_collapsed(self):
+        """Flags without a data point were deduped by description[:30], so two
+        artifacts sharing an opening phrase collapsed into one card."""
+        from analyzer import _analyze_patient, _dedup_by_biomarker
+        patient = database.get_or_create_patient(self.session, "Artifact Prefix Patient")
+        report = database.Report(
+            patient_id=patient.id, filename="artifact_prefix.pdf",
+            file_hash="artifact_prefix_hash", report_date=datetime(2025, 1, 1),
+        )
+        self.session.add(report)
+        self.session.flush()
+        for text in ("Patient berichtet über Müdigkeit",
+                     "Patient berichtet über Gelenkschmerzen"):
+            self.session.add(database.ReportArtifact(
+                report_id=report.id, category="Anamnese", text=text,
+            ))
+        self.session.commit()
+
+        flags = _dedup_by_biomarker(_analyze_patient(self.session, patient), self.session)
+        descriptions = [f.description for f in flags if f.category == "report_artifact"]
+        self.assertEqual(len(descriptions), 2, descriptions)
+        self.assertTrue(any("Müdigkeit" in d for d in descriptions))
+        self.assertTrue(any("Gelenkschmerzen" in d for d in descriptions))
+
 
 class TestParseReferenceRange(unittest.TestCase):
     def test_range_dash(self):

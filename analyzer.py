@@ -356,7 +356,11 @@ def _dedup_by_biomarker(flags: list[RiskFlag], session: SASession, max_flags: in
         if flag.data_point_id and flag.data_point_id in dp_map:
             cname = normalize_canonical_name(dp_map[flag.data_point_id].canonical_name)
         if cname is None:
-            cname = flag.description[:30].lower()
+            # No data point (missing_marker, cross-biomarker, report_artifact):
+            # key by category + FULL description. A 30-char prefix collapsed
+            # distinct findings sharing an opening phrase ("Patient berichtet
+            # über Müdigkeit" / "… über Gelenkschmerzen") into one card.
+            cname = f"{flag.category}\x00{flag.description}".lower()
 
         if cname not in biomarker_flags:
             biomarker_flags[cname] = []
